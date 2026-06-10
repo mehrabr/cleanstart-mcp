@@ -52,7 +52,7 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
   "mcpServers": {
     "cleanstart": {
       "command": "node",
-      "args": ["/absolute/path/to/cleanstart-mcp/server.mjs"]
+      "args": ["/absolute/path/to/cleanstart-mcp/cleanstart-mcp-server.mjs"]
     }
   }
 }
@@ -63,7 +63,7 @@ Restart Claude Desktop. The server will appear in your MCP tools.
 ### Configure in Claude Code
 
 ```bash
-claude mcp add cleanstart -- node /path/to/cleanstart-mcp/server.mjs
+claude mcp add cleanstart -- node /path/to/cleanstart-mcp/cleanstart-mcp-server.mjs
 ```
 
 ---
@@ -139,7 +139,7 @@ This tool hardens the *execution layer* — the container the agent's code runs 
 
 ```bash
 # 1. Start the server (in one terminal)
-node server.mjs
+node cleanstart-mcp-server.mjs
 
 # 2. In Claude Desktop, ask:
 #    "Use the cleanstart tool to compare python images"

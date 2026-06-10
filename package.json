@@ -3,13 +3,13 @@
   "version": "1.0.0",
   "description": "MCP server that executes AI agent code inside CleanStart hardened containers — zero CVEs in the sandbox itself",
   "type": "module",
-  "main": "server.mjs",
+  "main": "cleanstart-mcp-server.mjs",
   "bin": {
-    "cleanstart-mcp": "./server.mjs"
+    "cleanstart-mcp": "./cleanstart-mcp-server.mjs"
   },
   "scripts": {
-    "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "start": "node cleanstart-mcp-server.mjs",
+    "dev": "node --watch cleanstart-mcp-server.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0"
