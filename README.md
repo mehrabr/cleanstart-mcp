@@ -24,10 +24,12 @@ The LiteLLM supply chain attack (March 2026) showed that **container users were 
 ## The Fix
 
 ```
-cleanstart/python:latest  →  0 CVEs  ✓ signed  ✓ SBOM  ✓ 65MB
-cleanstart/node:latest    →  0 CVEs  ✓ signed  ✓ SBOM  ✓ 95MB
-cleanstart/go:latest      →  0 CVEs  ✓ signed  ✓ SBOM  ✓ 120MB
+cleanstart/python:latest-dev  →  0 CVEs  ✓ signed  ✓ SBOM  ✓ ~65MB
+cleanstart/node:latest-dev    →  0 CVEs  ✓ signed  ✓ SBOM  ✓ ~95MB
+cleanstart/go:latest-dev      →  0 CVEs  ✓ signed  ✓ SBOM  ✓ ~120MB
 ```
+
+> The `-dev` variants carry the toolchain needed to *execute* code (interpreter/compiler); the distroless `:latest` images are for shipping the final artifact. This server runs the `-dev` images so agents can actually run code inside them.
 
 **One line change. Same agent workflow. Zero inherited vulnerabilities.**
 
@@ -77,7 +79,9 @@ Execute a code snippet in a CleanStart hardened container.
 runtime: python | node | go | bash
 network: false (default — disabled for security)
 memory_mb: 256 (default)
-timeout_seconds: 30 (default)
+timeout_seconds: 30 (default, max 120)
+max_output_kb: 256 (default — output truncated past this)
+verify: false (default — set true to require a valid signature, fail-closed)
 ```
 
 Security defaults applied automatically:
@@ -103,6 +107,34 @@ Output: python:3.11 (169 CVEs, 950MB) vs cleanstart/python (0 CVEs, 65MB)
 
 ### `scan_image`
 CVE scan any Docker image via trivy (or representative data if trivy not installed).
+
+### `verify_image`
+Verify an image's cosign signature against your configured signing policy (see [Signature Verification](#signature-verification)). Reports `verified` / `failed` / `no-policy` / `skipped`.
+
+### `sbom_inspect`
+Inspect an image's Software Bill of Materials — package count, format, and a sample of packages. Uses `syft` if installed, otherwise an SBOM attached via `cosign`.
+
+---
+
+## Signature Verification
+
+"Signed images" only means something if the signature is checked. Point the server at a signer identity and it will verify with `cosign` before running:
+
+```bash
+# Keyless (Fulcio/Sigstore) identity:
+export CLEANSTART_COSIGN_IDENTITY='https://github.com/cleanstart/.*'
+export CLEANSTART_COSIGN_ISSUER='https://token.actions.githubusercontent.com'
+
+# …or a public key instead:
+export CLEANSTART_COSIGN_KEY='/path/to/cosign.pub'
+
+# Make verification mandatory — refuse to run unverified images:
+export CLEANSTART_REQUIRE_SIGNATURE=1
+```
+
+With no policy configured, code still runs but the result banner shows `Signature: ⚠ no-policy` — verification is always reported, never silently skipped. Per-call, pass `verify: true` to `run_code` / `run_file` to require it for a single run. Pin images by digest by filling in the `digest` field in the image registry.
+
+See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ---
 
@@ -160,8 +192,8 @@ node cleanstart-mcp-server.mjs
 
 ## Roadmap
 
-- [ ] Add `verify_image` tool — cosign signature verification
-- [ ] Add `sbom_inspect` tool — parse and display SBOM from CleanStart image  
+- [x] Add `verify_image` tool — cosign signature verification
+- [x] Add `sbom_inspect` tool — parse and display SBOM from CleanStart image  
 - [ ] Support CleanStart enterprise registry (authenticated pulls)
 - [ ] Add waddler integration — run DuckDB ETL pipelines in CleanStart containers
 - [ ] Kubernetes admission webhook example

@@ -25,17 +25,121 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { execFile, spawn } from "child_process";
 import { promisify } from "util";
-import { writeFileSync, mkdtempSync, unlinkSync, rmdirSync } from "fs";
+import { writeFileSync, mkdtempSync, unlinkSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
 const execFileAsync = promisify(execFile);
+
+// ── Safety bounds for user-supplied limits ──────────────────────────────────
+// The MCP inputs are advisory; clamp them so a bad value (negative, NaN, or an
+// absurd 999999) can't disable a resource limit or hang the host.
+const LIMITS = {
+  memoryMb: { min: 64, max: 4096, default: 256 },
+  timeoutSeconds: { min: 1, max: 120, default: 30 },
+  maxOutputKb: { min: 1, max: 4096, default: 256 },
+};
+
+function clampInt(value, { min, max, default: dflt }) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+// Resolve the full image reference, preferring a pinned digest when present.
+// Pinning by digest (image@sha256:…) is the supply-chain-safe default — a
+// floating tag like :latest-dev can be repointed under you between pulls.
+// Fill each registry entry's `digest` from `cosign verify` / `crane digest`
+// / `docker buildx imagetools inspect`.
+function imageRef(spec) {
+  return spec.digest ? `${spec.image}@${spec.digest}` : spec.image;
+}
+
+// ── Signature verification (cosign) ─────────────────────────────────────────
+// The whole pitch is "signed images," so verify the signature before executing
+// anything. The signer identity isn't hardcoded — supply it via env:
+//   CLEANSTART_COSIGN_KEY                          public key (path or URL)
+//   CLEANSTART_COSIGN_IDENTITY + ..._COSIGN_ISSUER keyless (Fulcio) identity
+// With no policy configured we report "no-policy" instead of silently passing.
+async function verifyImageSignature(imageReference) {
+  try {
+    await execFileAsync("cosign", ["version"], { timeout: 5000 });
+  } catch {
+    return { verified: false, status: "skipped", detail: "cosign not installed (brew install cosign) — signature unchecked" };
+  }
+
+  const key = process.env.CLEANSTART_COSIGN_KEY;
+  const identity = process.env.CLEANSTART_COSIGN_IDENTITY;
+  const issuer = process.env.CLEANSTART_COSIGN_ISSUER;
+
+  const args = ["verify", "--output", "json"];
+  if (key) {
+    args.push("--key", key);
+  } else if (identity && issuer) {
+    args.push("--certificate-identity-regexp", identity, "--certificate-oidc-issuer", issuer);
+  } else {
+    return {
+      verified: false,
+      status: "no-policy",
+      detail: "no signing policy configured — set CLEANSTART_COSIGN_KEY, or CLEANSTART_COSIGN_IDENTITY + CLEANSTART_COSIGN_ISSUER",
+    };
+  }
+  args.push(imageReference);
+
+  try {
+    await execFileAsync("cosign", args, { timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+    return { verified: true, status: "verified", detail: "cosign signature verified" };
+  } catch (err) {
+    const msg = (err.stderr || err.message || "").toString().trim().slice(0, 400);
+    return { verified: false, status: "failed", detail: `cosign verification FAILED: ${msg}` };
+  }
+}
+
+// ── SBOM inspection ─────────────────────────────────────────────────────────
+// Prefer syft (reads any image); fall back to an SBOM attached via cosign.
+async function inspectSbom(imageReference) {
+  try {
+    const { stdout } = await execFileAsync("syft", [imageReference, "-o", "spdx-json", "-q"], {
+      timeout: 120000, maxBuffer: 64 * 1024 * 1024,
+    });
+    const doc = JSON.parse(stdout);
+    const pkgs = doc.packages || [];
+    return {
+      source: "syft",
+      format: doc.spdxVersion || "SPDX",
+      packageCount: pkgs.length,
+      sample: pkgs.slice(0, 15).map((p) => `${p.name}@${p.versionInfo || "?"}`),
+    };
+  } catch {
+    try {
+      const { stdout } = await execFileAsync("cosign", ["download", "sbom", imageReference], {
+        timeout: 60000, maxBuffer: 64 * 1024 * 1024,
+      });
+      try {
+        const doc = JSON.parse(stdout);
+        if (Array.isArray(doc.packages)) {
+          return { source: "cosign", format: doc.spdxVersion || "SPDX", packageCount: doc.packages.length,
+            sample: doc.packages.slice(0, 15).map((p) => `${p.name}@${p.versionInfo || "?"}`) };
+        }
+        if (Array.isArray(doc.components)) {
+          return { source: "cosign", format: "CycloneDX", packageCount: doc.components.length,
+            sample: doc.components.slice(0, 15).map((c) => `${c.name}@${c.version || "?"}`) };
+        }
+      } catch {}
+      return { source: "cosign", format: "unknown", packageCount: null, sample: [] };
+    } catch (err) {
+      const msg = (err.stderr || err.message || "").toString().trim().slice(0, 300);
+      return { source: "unavailable", error: `install syft (brew install syft) or attach an SBOM via cosign. ${msg}` };
+    }
+  }
+}
 
 // ── CleanStart image registry ──────────────────────────────────────────────
 // Maps language/runtime → { cleanstart image, public equivalent, notes }
 const CLEANSTART_IMAGES = {
   python: {
     image: "cleanstart/python:latest-dev",
+    digest: null, // set to "sha256:…" to pin
     public: "python:3.11",
     language: "python",
     cmd: "python3",
@@ -47,6 +151,7 @@ const CLEANSTART_IMAGES = {
   },
   node: {
     image: "cleanstart/node:latest-dev",
+    digest: null, // set to "sha256:…" to pin
     public: "node:20",
     language: "javascript",
     cmd: "node",
@@ -58,6 +163,7 @@ const CLEANSTART_IMAGES = {
   },
   go: {
     image: "cleanstart/go:latest-dev",
+    digest: null, // set to "sha256:…" to pin
     public: "golang:1.22",
     language: "go",
     cmd: "go run",
@@ -69,6 +175,7 @@ const CLEANSTART_IMAGES = {
   },
   bash: {
     image: "cleanstart/bash:latest-dev",
+    digest: null, // set to "sha256:…" to pin
     public: "ubuntu:22.04",
     language: "bash",
     cmd: "sh",
@@ -129,21 +236,40 @@ async function runInCleanStartContainer(opts) {
     timeoutMs = 30000,
     memoryMb = 256,
     networkDisabled = true,
+    maxOutputBytes = 256 * 1024,
   } = opts;
 
-  // Write code to a temp file
+  // Write code to a host temp file, readable only by us (0600).
   const tmpDir = mkdtempSync(join(tmpdir(), "cleanstart-mcp-"));
   const codeFile = join(tmpDir, `code${ext}`);
-  writeFileSync(codeFile, code, "utf8");
+  writeFileSync(codeFile, code, { encoding: "utf8", mode: 0o600 });
+
+  // Unique name (+random suffix so two runs in the same ms can't collide) lets
+  // us kill the container explicitly on timeout / output overflow.
+  const containerName = `cleanstart-mcp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  // The root filesystem stays read-only for every runtime. The only writable
+  // surface is one size-capped tmpfs at /tmp. Go is special: `go run` compiles
+  // a binary and then EXECUTES it, so its scratch space must allow exec; every
+  // other runtime gets a noexec tmpfs.
+  const isGo = language === "go";
+  const tmpfsOpts = [
+    "rw",
+    `size=${isGo ? 256 : 64}m`,
+    "nosuid",
+    "nodev",
+    "mode=1777",
+    ...(isGo ? [] : ["noexec"]),
+  ].join(",");
 
   const dockerArgs = [
     "run",
     "--rm",
-    "--name", `cleanstart-mcp-${Date.now()}`,
+    "--name", containerName,
 
     // Resource limits — prevent runaway agent code
     `--memory=${memoryMb}m`,
-    "--memory-swap=0",
+    `--memory-swap=${memoryMb}m`, // equal to --memory => swap fully disabled
     "--cpus=0.5",
     "--pids-limit=50",
 
@@ -158,68 +284,122 @@ async function runInCleanStartContainer(opts) {
     // Mount code read-only
     "--mount", `type=bind,source=${codeFile},target=/code/run${ext},readonly`,
 
-    // Temp dir for any writes the code needs
-    "--tmpfs", "/tmp:size=64m,noexec",
+    // Single writable surface, used as the working directory
+    "--tmpfs", `/tmp:${tmpfsOpts}`,
+    "--workdir", "/tmp",
 
     // Run as non-root
     "--user=65534:65534",  // nobody:nogroup
-
-    image,
   ];
 
-  // Language-specific run command
-  if (language === "python") {
-    dockerArgs.push("python3", `/code/run${ext}`);
-  } else if (language === "javascript") {
-    dockerArgs.push("node", `/code/run${ext}`);
-  } else if (language === "go") {
-    // Go needs a writable area for build cache
-    dockerArgs.splice(dockerArgs.indexOf("--read-only"), 1);
-    dockerArgs.push("go", "run", `/code/run${ext}`);
-  } else if (language === "bash") {
-    dockerArgs.push("sh", `/code/run${ext}`);
-  } else {
-    dockerArgs.push(cmd, `/code/run${ext}`);
+  // Go needs a writable HOME / build cache; point them at the tmpfs.
+  if (isGo) {
+    dockerArgs.push(
+      "--env", "HOME=/tmp",
+      "--env", "GOCACHE=/tmp/.gocache",
+      "--env", "GOTMPDIR=/tmp",
+      "--env", "GOPATH=/tmp/go",
+      "--env", "GOFLAGS=-mod=mod",
+    );
   }
+
+  // CleanStart -dev images set the language interpreter as the image
+  // ENTRYPOINT, so whatever we pass as the container command is appended to it
+  // as *arguments*. Passing the interpreter again (e.g. "python3 /code/run.py")
+  // doubles it up: the entrypoint `python3` receives `python3` as its script
+  // path and — with --workdir /tmp — fails looking for /tmp/python3. So we
+  // override the entrypoint explicitly here; the invocation is then the same
+  // regardless of what each image happens to declare. Inspect an image with:
+  //   docker inspect <image> --format '{{.Config.Entrypoint}} {{.Config.Cmd}}'
+  let entrypoint;
+  let runArgs;
+  if (language === "python") {
+    entrypoint = "python3"; runArgs = [`/code/run${ext}`];
+  } else if (language === "javascript") {
+    entrypoint = "node"; runArgs = [`/code/run${ext}`];
+  } else if (language === "go") {
+    entrypoint = "go"; runArgs = ["run", `/code/run${ext}`];
+  } else if (language === "bash") {
+    entrypoint = "sh"; runArgs = [`/code/run${ext}`];
+  } else {
+    const parts = String(cmd).trim().split(/\s+/);
+    entrypoint = parts[0];
+    runArgs = [...parts.slice(1), `/code/run${ext}`];
+  }
+
+  // --entrypoint must come before the image; runArgs become the command.
+  dockerArgs.push("--entrypoint", entrypoint, image, ...runArgs);
+
+  const killContainer = () => {
+    execFile("docker", ["kill", containerName], { timeout: 5000 }, () => {});
+  };
+  const cleanup = () => {
+    try { unlinkSync(codeFile); } catch {}
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  };
 
   return new Promise((resolve) => {
     const startMs = Date.now();
-    const proc = spawn("docker", dockerArgs, { timeout: timeoutMs });
+    const proc = spawn("docker", dockerArgs);
+
     let stdout = "";
     let stderr = "";
+    let bytes = 0;
+    let truncated = false;
+    let timedOut = false;
 
-    proc.stdout.on("data", (d) => (stdout += d.toString()));
-    proc.stderr.on("data", (d) => (stderr += d.toString()));
+    // Hard timeout: kill the container by name. Node's spawn `timeout` only
+    // signals the docker CLI; a process that traps SIGTERM can outlive it, so
+    // we stop the container itself.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killContainer();
+    }, timeoutMs);
+
+    const capture = (chunk, isOut) => {
+      if (truncated) return; // already at the cap; drop the rest
+      bytes += chunk.length;
+      if (isOut) stdout += chunk.toString();
+      else stderr += chunk.toString();
+      if (bytes > maxOutputBytes) {
+        // Bound host memory — don't let a gigabyte flood accumulate in-process.
+        truncated = true;
+        killContainer();
+      }
+    };
+
+    proc.stdout.on("data", (d) => capture(d, true));
+    proc.stderr.on("data", (d) => capture(d, false));
 
     proc.on("close", (code) => {
+      clearTimeout(timer);
       const elapsedMs = Date.now() - startMs;
-      try {
-        unlinkSync(codeFile);
-        rmdirSync(tmpDir);
-      } catch {}
+      cleanup();
       resolve({
         exitCode: code,
         stdout: stdout.trim(),
         stderr: stderr.trim(),
         elapsedMs,
         image,
+        timedOut,
+        truncated,
+        maxOutputBytes,
         securityProfile: {
           networkDisabled,
-          readOnly: language !== "go",
+          readOnly: true, // root fs is read-only for every runtime now
           noNewPrivileges: true,
           capsDropped: "ALL",
           runAsUser: "nobody (65534)",
           memoryLimitMb: memoryMb,
+          swapDisabled: true,
         },
       });
     });
 
     proc.on("error", (err) => {
-      try {
-        unlinkSync(codeFile);
-        rmdirSync(tmpDir);
-      } catch {}
-      resolve({ exitCode: -1, stdout: "", stderr: err.message, elapsedMs: 0, image });
+      clearTimeout(timer);
+      cleanup();
+      resolve({ exitCode: -1, stdout: "", stderr: err.message, elapsedMs: 0, image, timedOut, truncated });
     });
   });
 }
@@ -272,20 +452,23 @@ async function trivyScan(imageName) {
 
 // ── Format helpers ─────────────────────────────────────────────────────────
 
-function formatRunResult(result, runtime) {
+function formatRunResult(result, runtime, verification) {
   const lines = [
     `╔══ CleanStart Sandbox Execution ══════════════════════════════╗`,
     `  Image:    ${result.image}`,
     `  Runtime:  ${runtime}`,
     `  Exit:     ${result.exitCode === 0 ? "✓ 0 (success)" : `✗ ${result.exitCode}`}`,
-    `  Time:     ${result.elapsedMs}ms`,
+    `  Time:     ${result.elapsedMs}ms${result.timedOut ? "  ⚠ TIMED OUT — container killed" : ""}`,
     `  Network:  ${result.securityProfile?.networkDisabled ? "🔒 disabled" : "⚠ enabled"}`,
     `  User:     ${result.securityProfile?.runAsUser || "unknown"}`,
     `  Caps:     ${result.securityProfile?.capsDropped === "ALL" ? "ALL dropped" : "default"}`,
-    `  Memory:   ${result.securityProfile?.memoryLimitMb}MB limit`,
-    `╚══════════════════════════════════════════════════════════════╝`,
-    "",
+    `  Memory:   ${result.securityProfile?.memoryLimitMb}MB limit (swap off)`,
   ];
+  if (verification) {
+    lines.push(`  Signature: ${verification.verified ? "✓ verified" : `⚠ ${verification.status}`}`);
+  }
+  lines.push(`╚══════════════════════════════════════════════════════════════╝`);
+  lines.push("");
 
   if (result.stdout) {
     lines.push("── stdout ──────────────────────────────────────────────────────");
@@ -295,6 +478,10 @@ function formatRunResult(result, runtime) {
   if (result.stderr) {
     lines.push("── stderr ──────────────────────────────────────────────────────");
     lines.push(result.stderr);
+    lines.push("");
+  }
+  if (result.truncated) {
+    lines.push(`⚠ output truncated at ${Math.round((result.maxOutputBytes || 0) / 1024)}KB — container killed to bound host memory`);
     lines.push("");
   }
   if (!result.stdout && !result.stderr) {
@@ -316,7 +503,7 @@ function formatCVEBar(count, max, char = "█") {
 const server = new Server(
   {
     name: "cleanstart-mcp",
-    version: "1.0.0",
+    version: "1.1.0",
   },
   {
     capabilities: { tools: {} },
@@ -343,7 +530,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           "Execute a code snippet inside a CleanStart hardened container. " +
           "Supports python, node, go, bash. " +
           "Security defaults: network disabled, non-root user, all capabilities dropped, read-only filesystem, memory limited. " +
-          "This is the CVE-safe alternative to running code in public base images.",
+          "This is the CVE-safe alternative to running code in public base images. " +
+          "Optionally verifies the image signature (cosign) before running.",
         inputSchema: {
           type: "object",
           properties: {
@@ -369,8 +557,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             timeout_seconds: {
               type: "number",
-              description: "Execution timeout in seconds (default: 30)",
+              description: "Execution timeout in seconds (default: 30, max: 120)",
               default: 30,
+            },
+            max_output_kb: {
+              type: "number",
+              description: "Max captured stdout+stderr in KB before truncating and killing the container (default: 256)",
+              default: 256,
+            },
+            verify: {
+              type: "boolean",
+              description: "Require a valid image signature before running (fail-closed). Needs a configured cosign policy. Default: false, or set env CLEANSTART_REQUIRE_SIGNATURE=1.",
+              default: false,
             },
           },
           required: ["code"],
@@ -392,6 +590,31 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               enum: ["python", "node", "go", "bash"],
               description: "Runtime to use",
+            },
+            network: {
+              type: "boolean",
+              description: "Enable network access inside container (default: false)",
+              default: false,
+            },
+            memory_mb: {
+              type: "number",
+              description: "Memory limit in MB (default: 256)",
+              default: 256,
+            },
+            timeout_seconds: {
+              type: "number",
+              description: "Execution timeout in seconds (default: 30, max: 120)",
+              default: 30,
+            },
+            max_output_kb: {
+              type: "number",
+              description: "Max captured output in KB before truncating (default: 256)",
+              default: 256,
+            },
+            verify: {
+              type: "boolean",
+              description: "Require a valid image signature before running (fail-closed).",
+              default: false,
             },
           },
           required: ["file_path", "runtime"],
@@ -431,6 +654,43 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           required: ["image"],
         },
       },
+      {
+        name: "verify_image",
+        description:
+          "Verify a container image's cosign signature against the configured CleanStart signing policy " +
+          "(CLEANSTART_COSIGN_KEY, or CLEANSTART_COSIGN_IDENTITY + CLEANSTART_COSIGN_ISSUER). " +
+          "Reports verified / failed / no-policy / skipped.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            image: { type: "string", description: "Image to verify (e.g. 'cleanstart/python:latest-dev')" },
+            runtime: {
+              type: "string",
+              enum: ["python", "node", "go", "bash"],
+              description: "Alternatively, verify the CleanStart image for this runtime",
+            },
+          },
+          required: [],
+        },
+      },
+      {
+        name: "sbom_inspect",
+        description:
+          "Inspect the Software Bill of Materials for an image — package count, format, and a sample of " +
+          "packages. Uses syft if installed, else an SBOM attached via cosign.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            image: { type: "string", description: "Image to inspect" },
+            runtime: {
+              type: "string",
+              enum: ["python", "node", "go", "bash"],
+              description: "Alternatively, inspect the CleanStart image for this runtime",
+            },
+          },
+          required: [],
+        },
+      },
     ],
   };
 });
@@ -443,7 +703,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (name === "list_images") {
     const lines = [
       "╔══ CleanStart Image Registry ═════════════════════════════════╗",
-      "  Available hardened runtimes — 0 CVEs, signed, SLSA Level 2+",
+      "  Hardened runtimes (CleanStart policy: 0 CVEs, signed, SBOM)",
       "╚══════════════════════════════════════════════════════════════╝",
       "",
     ];
@@ -453,12 +713,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         (1 - img.approx_size_mb / img.public_size_mb) * 100
       );
       lines.push(`  ${key.toUpperCase().padEnd(8)} ${img.image}`);
-      lines.push(`           ✓ 0 CVEs  (public ${img.public}: ~${img.approx_public_cves} CVEs)`);
-      lines.push(`           ✓ ${img.approx_size_mb}MB  (public: ~${img.public_size_mb}MB — ${sizeReduction}% smaller)`);
-      lines.push(`           ✓ Signed · Verified · SBOM included`);
+      lines.push(`           • CleanStart: 0 known CVEs · signed + SBOM (CleanStart policy)`);
+      lines.push(`           • Public ${img.public}: ~${img.approx_public_cves} CVEs (estimate — scan_image for live data)`);
+      lines.push(`           • Size: ~${img.approx_size_mb}MB vs ~${img.public_size_mb}MB public (~${sizeReduction}% smaller, approx)`);
+      lines.push(`           • Verify locally: verify_image / sbom_inspect`);
       lines.push("");
     }
 
+    lines.push("  Note: public-image CVE/size figures are indicative; run scan_image");
+    lines.push("  for live trivy data and verify_image to confirm signatures.");
+    lines.push("");
     lines.push("  Pull any image:");
     lines.push("    docker pull cleanstart/python:latest-dev");
     lines.push("    docker pull cleanstart/node:latest-dev");
@@ -495,7 +759,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             "Then the server will execute your code inside:",
             `  ${spec.image}`,
             "",
-            "This image has 0 CVEs vs ~${spec.approx_public_cves} in the public equivalent.",
+            `This image has 0 CVEs vs ~${spec.approx_public_cves} in the public equivalent.`,
             "",
             "Code that would have been executed:",
             "─────────────────────────────────",
@@ -507,33 +771,51 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     // Pull image if not already local
-    if (!(await imageExists(spec.image))) {
+    const ref = imageRef(spec);
+    if (!(await imageExists(ref))) {
       try {
-        await pullImage(spec.image);
+        await pullImage(ref);
       } catch (err) {
         return {
           content: [{
             type: "text",
-            text: `Failed to pull ${spec.image}: ${err.message}\n\nMake sure you have network access and Docker Hub credentials if required.`,
+            text: `Failed to pull ${ref}: ${err.message}\n\nMake sure you have network access and Docker Hub credentials if required.`,
           }],
           isError: true,
         };
       }
     }
 
+    // Verify the image signature before executing (fail-closed if required).
+    const verification = await verifyImageSignature(ref);
+    const requireSig = process.env.CLEANSTART_REQUIRE_SIGNATURE === "1" || args.verify === true;
+    if (requireSig && !verification.verified) {
+      return {
+        content: [{
+          type: "text",
+          text:
+            `Refusing to run — image signature not verified (${verification.status}).\n` +
+            `${verification.detail}\n\n` +
+            `Configure a signing policy (see README "Signature verification") or pass verify=false to bypass.`,
+        }],
+        isError: true,
+      };
+    }
+
     const result = await runInCleanStartContainer({
-      image: spec.image,
+      image: ref,
       code: args.code,
       language: spec.language,
       cmd: spec.cmd,
       ext: spec.ext,
       networkDisabled: !(args.network ?? false),
-      memoryMb: args.memory_mb ?? 256,
-      timeoutMs: (args.timeout_seconds ?? 30) * 1000,
+      memoryMb: clampInt(args.memory_mb, LIMITS.memoryMb),
+      timeoutMs: clampInt(args.timeout_seconds, LIMITS.timeoutSeconds) * 1000,
+      maxOutputBytes: clampInt(args.max_output_kb, LIMITS.maxOutputKb) * 1024,
     });
 
     return {
-      content: [{ type: "text", text: formatRunResult(result, runtime) }],
+      content: [{ type: "text", text: formatRunResult(result, runtime, verification) }],
       isError: result.exitCode !== 0,
     };
   }
@@ -568,20 +850,40 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
-    if (!(await imageExists(spec.image))) {
-      await pullImage(spec.image);
+    const ref = imageRef(spec);
+    if (!(await imageExists(ref))) {
+      await pullImage(ref);
+    }
+
+    const verification = await verifyImageSignature(ref);
+    const requireSig = process.env.CLEANSTART_REQUIRE_SIGNATURE === "1" || args.verify === true;
+    if (requireSig && !verification.verified) {
+      return {
+        content: [{
+          type: "text",
+          text:
+            `Refusing to run — image signature not verified (${verification.status}).\n` +
+            `${verification.detail}\n\n` +
+            `Configure a signing policy (see README "Signature verification") or pass verify=false to bypass.`,
+        }],
+        isError: true,
+      };
     }
 
     const result = await runInCleanStartContainer({
-      image: spec.image,
+      image: ref,
       code,
       language: spec.language,
       cmd: spec.cmd,
       ext: spec.ext,
+      networkDisabled: !(args.network ?? false),
+      memoryMb: clampInt(args.memory_mb, LIMITS.memoryMb),
+      timeoutMs: clampInt(args.timeout_seconds, LIMITS.timeoutSeconds) * 1000,
+      maxOutputBytes: clampInt(args.max_output_kb, LIMITS.maxOutputKb) * 1024,
     });
 
     return {
-      content: [{ type: "text", text: formatRunResult(result, runtime) }],
+      content: [{ type: "text", text: formatRunResult(result, runtime, verification) }],
       isError: result.exitCode !== 0,
     };
   }
@@ -628,29 +930,34 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     lines.push(`  SBOM:          ✗ Not included`);
     lines.push(`  Signed:        ✗ Unsigned`);
     lines.push("");
-    lines.push(`  CLEANSTART     ${spec.image}`);
+    const csTotal = csScan.total ?? 0;
+    const publicTotal = publicScan.total ?? spec.approx_public_cves;
+    lines.push(`  CLEANSTART     ${imageRef(spec)}`);
     lines.push(`  ─────────────────────────────────────────────────────────`);
-    lines.push(`  CVEs total:    0  ✓`);
-    lines.push(`  CRITICAL       0  ✓`);
-    lines.push(`  HIGH           0  ✓`);
-    lines.push(`  MEDIUM         0  ✓`);
-    lines.push(`  Image size:    ~${spec.approx_size_mb}MB  (${sizeReduction}% smaller)`);
-    lines.push(`  SBOM:          ✓ Included, SPDX-2.3`);
-    lines.push(`  Signed:        ✓ Cosign / Sigstore`);
-    lines.push(`  SLSA:          ✓ Level 2+`);
-    lines.push(`  Rebuilt daily  ✓`);
+    lines.push(`  CVEs total:    ${csTotal}  ${csTotal === 0 ? "✓" : "⚠"}`);
+    if (csScan.counts) {
+      for (const [sev, count] of Object.entries(csScan.counts)) {
+        if (count > 0) {
+          lines.push(`  ${sev.padEnd(12)} ${String(count).padStart(4)}  ${formatCVEBar(count, maxCVEs)}`);
+        }
+      }
+    }
+    lines.push(`  Image size:    ~${spec.approx_size_mb}MB  (~${sizeReduction}% smaller, approx)`);
+    lines.push(`  SBOM:          ✓ per CleanStart policy (sbom_inspect to view)`);
+    lines.push(`  Signed:        ✓ per CleanStart policy (verify_image to confirm)`);
     lines.push("");
     lines.push(`  VERDICT`);
     lines.push(`  ─────────────────────────────────────────────────────────`);
-    lines.push(`  CVEs eliminated:  ${publicScan.total ?? spec.approx_public_cves}`);
-    lines.push(`  Size reduction:   ${sizeReduction}%`);
+    lines.push(`  CVEs eliminated:  ${Math.max(publicTotal - csTotal, 0)}`);
+    lines.push(`  Size reduction:   ~${sizeReduction}%`);
     lines.push(`  Dockerfile change: FROM ${spec.public}`);
     lines.push(`                  → FROM ${spec.image}`);
     lines.push(`  (one line, no other changes required)`);
 
-    if (publicScan.source === "representative_data") {
+    if (publicScan.source === "representative_data" || csScan.source === "representative_data") {
       lines.push("");
-      lines.push(`  ℹ  ${publicScan.note}`);
+      lines.push(`  ℹ  Some figures are representative (trivy not installed / image not pulled).`);
+      lines.push(`     Install trivy for live scans: brew install trivy`);
     }
 
     lines.push("╚══════════════════════════════════════════════════════════════╝");
@@ -666,7 +973,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const scan = await trivyScan(image);
 
     const lines = [
-      `╔══ CVE Scan: ${image} `,
+      `╔══ CVE Scan ══════════════════════════════════════════════════╗`,
+      `  Image:    ${image}`,
       "",
       `  Source:   ${scan.source}`,
       `  Total:    ${scan.total ?? "unknown"}`,
@@ -694,6 +1002,58 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return {
       content: [{ type: "text", text: lines.join("\n") }],
     };
+  }
+
+  // ── verify_image ──────────────────────────────────────────────────────────
+  if (name === "verify_image") {
+    let target = args.image;
+    if (!target && args.runtime && CLEANSTART_IMAGES[args.runtime]) {
+      target = imageRef(CLEANSTART_IMAGES[args.runtime]);
+    }
+    if (!target) {
+      return { content: [{ type: "text", text: "Provide `image` or `runtime`." }], isError: true };
+    }
+    const v = await verifyImageSignature(target);
+    const lines = [
+      `╔══ Signature Verification ════════════════════════════════════╗`,
+      `  Image:   ${target}`,
+      `  Status:  ${v.verified ? "✓ verified" : `✗ ${v.status}`}`,
+      `  Detail:  ${v.detail}`,
+      `╚══════════════════════════════════════════════════════════════╝`,
+    ];
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+      isError: v.status === "failed",
+    };
+  }
+
+  // ── sbom_inspect ──────────────────────────────────────────────────────────
+  if (name === "sbom_inspect") {
+    let target = args.image;
+    if (!target && args.runtime && CLEANSTART_IMAGES[args.runtime]) {
+      target = imageRef(CLEANSTART_IMAGES[args.runtime]);
+    }
+    if (!target) {
+      return { content: [{ type: "text", text: "Provide `image` or `runtime`." }], isError: true };
+    }
+    const s = await inspectSbom(target);
+    const lines = [
+      `╔══ SBOM Inspection ═══════════════════════════════════════════╗`,
+      `  Image:    ${target}`,
+      `  Source:   ${s.source}`,
+    ];
+    if (s.error) {
+      lines.push(`  Error:    ${s.error}`);
+    } else {
+      lines.push(`  Format:   ${s.format}`);
+      lines.push(`  Packages: ${s.packageCount ?? "unknown"}`);
+      if (s.sample && s.sample.length) {
+        lines.push("  Sample:");
+        for (const p of s.sample) lines.push(`    - ${p}`);
+      }
+    }
+    lines.push(`╚══════════════════════════════════════════════════════════════╝`);
+    return { content: [{ type: "text", text: lines.join("\n") }], isError: !!s.error };
   }
 
   return {

@@ -1,6 +1,6 @@
 {
   "name": "cleanstart-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server that executes AI agent code inside CleanStart hardened containers — zero CVEs in the sandbox itself",
   "type": "module",
   "main": "cleanstart-mcp-server.mjs",
@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node cleanstart-mcp-server.mjs",
-    "dev": "node --watch cleanstart-mcp-server.mjs"
+    "dev": "node --watch cleanstart-mcp-server.mjs",
+    "test": "node test/smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0"
@@ -19,5 +20,13 @@
   },
   "keywords": ["mcp", "model-context-protocol", "cleanstart", "container-security", "sandbox", "devsecops", "zero-cve"],
   "author": "Mehrab Rahman <mehrabmrahman@gmail.com>",
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mehrabr/cleanstart-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mehrabr/cleanstart-mcp/issues"
+  },
+  "homepage": "https://github.com/mehrabr/cleanstart-mcp#readme"
 }

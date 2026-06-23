@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Syntax check
+        run: node --check cleanstart-mcp-server.mjs
+
+      - name: Smoke test (MCP handshake + tool listing)
+        run: npm test
+
+# Note: there is no container-execution job here on purpose. Running code in the
+# real cleanstart/* images requires registry access (and possibly auth), which
+# would make CI flaky and slow. The smoke test deliberately covers only the
+# Docker-free paths. An integration job that pulls the images can be added once
+# a pull-through cache or registry credentials are wired into CI secrets.
